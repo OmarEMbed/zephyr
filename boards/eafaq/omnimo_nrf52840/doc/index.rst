@@ -1,12 +1,12 @@
 .. _omnimo_nrf52840:
 
-OmniMo nRF52840
+Omnimo nRF52840
 ###############
 
 Overview
 ********
 
-The OmniMo nRF52840 is a compact (68 x 25.4 mm) development board built
+The Omnimo nRF52840 is a compact (68 x 25.4 mm) development board built
 around the Nordic Semiconductor nRF52840 multiprotocol SoC (mounted as a
 Raytec MDBT50Q-1MV2 module), designed and produced by eAFAQ and sold on
 `Crowd Supply`_ and `elecrow'. It combines four expansion systems on one board: an
@@ -17,9 +17,9 @@ with Feather-compatible sensors, click boards, Pmod modules and I2C sensors.
 .. figure:: img/omnimo_nrf52840.jpg
      :width: 500px
      :align: center
-     :alt: OmniMo nRF52840
+     :alt: Omnimo nRF52840
 
-     OmniMo nRF52840 (Credit: eAFAQ)
+     Omnimo nRF52840 (Credit: eAFAQ)
 
 Hardware
 ********
@@ -52,9 +52,9 @@ Hardware
 .. figure:: img/omnimo_nrf52840_pinout.jpg
      :width: 700px
      :align: center
-     :alt: OmniMo nRF52840 pinout
+     :alt: Omnimo nRF52840 pinout
 
-     Official OmniMo nRF52840 pinout (Credit: eAFAQ)
+     Official Omnimo nRF52840 pinout (Credit: eAFAQ)
 
 
 
@@ -120,7 +120,7 @@ Programming and Debugging
 
 .. zephyr:board-supported-runners::
 
-The OmniMo nRF52840 does not include an on-board debug probe. There
+The Omnimo nRF52840 does not include an on-board debug probe. There
 are three ways to program it:
 
 1. **SWD header (recommended for development)**: connect an external
@@ -199,8 +199,8 @@ are kept as regular GPIOs and the NFCT peripheral is disabled.
 References
 ==========
 
-- `OmniMo nRF52840 on Crowd Supply`_
-- `OmniMo hardware repository (schematics, pinout)`_
+- `Omnimo nRF52840 on Crowd Supply`_
+- `Omnimo hardware repository (schematics, pinout)`_
 
 .. _Crowd Supply:
    https://www.crowdsupply.com/eafaq/omnimo-nrf52840
