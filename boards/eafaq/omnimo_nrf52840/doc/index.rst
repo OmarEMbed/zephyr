@@ -9,7 +9,7 @@ Overview
 The Omnimo nRF52840 is a compact (68 x 25.4 mm) development board built
 around the Nordic Semiconductor nRF52840 multiprotocol SoC (mounted as a
 Raytec MDBT50Q-1MV2 module), designed and produced by eAFAQ and sold on
-`Crowd Supply`_ and `elecrow'. It combines four expansion systems on one board: an
+`Crowd Supply`_ , `Elecrow`_ and `Powertech`_. It combines four expansion systems on one board: an
 Adafruit-Feather-compatible GPIO header, a mikroBUS socket, a Pmod
 socket and a Qwiic/Stemma QT connector, making it easy to prototype
 with Feather-compatible sensors, click boards, Pmod modules and I2C sensors.
@@ -193,17 +193,22 @@ chosen).
 NFC
 ===
 
-P0.09/P0.10 are wired to the NFC antenna connector. By default they
+P0.09/P0.10 are wired to the NFC antenna pins. By default they
 are kept as regular GPIOs and the NFCT peripheral is disabled. 
 
 References
-==========
+**********
+.. target-notes::
 
-- `Omnimo nRF52840 on Crowd Supply`_
-- `Omnimo hardware repository (schematics, pinout)`_
+.. _elecrow: 
+   https://www.elecrow.com/omnimo-nrf52840.html
+
+.. _Powertech:
+   https://powertech-dz.org/product/sans-titre/
+
+.. _Omnimo hardware repository (schematics, pinout):
+    https://github.com/eAFAQ/omnimo-nRF52840/tree/main
 
 .. _Crowd Supply:
    https://www.crowdsupply.com/eafaq/omnimo-nrf52840
 
-.. elecrow 
-https://www.elecrow.com/omnimo-nrf52840.html
