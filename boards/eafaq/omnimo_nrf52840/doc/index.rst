@@ -167,11 +167,7 @@ Bluetooth, Thread and Zigbee applications run out of the box thanks to
 the nRF52840 radio (``ieee802154`` enabled, ``zephyr,ieee802154``
 chosen).
 
-NFC
-===
 
-P0.09/P0.10 are wired to the NFC antenna pins. By default they
-are kept as regular GPIOs and the NFCT peripheral is disabled. 
 
 References
 **********
