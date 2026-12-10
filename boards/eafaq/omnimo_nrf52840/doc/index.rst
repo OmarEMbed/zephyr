@@ -21,7 +21,7 @@ applications and a wide range of electronic and IoT projects.
 
      Omnimo nRF52840 (Credit: eAFAQ)
 
-`Hardware`_ 
+Hardware
 ********
 
 - nRF52840 SoC on a Raytac MDBT50Q-1MV2 module: ARM Cortex-M4F @ 64 MHz,
@@ -48,6 +48,7 @@ applications and a wide range of electronic and IoT projects.
 - 2x5, 1.27 mm SWD debug header (SWDIO, SWCLK, SWO, RESET)
 - NFC antenna pins on P0.09 (NFC1) / P0.10 (NFC2)
 - USB VID/PID: ``0x1209:0xCECE`` (pid.codes registered)
+- Omnimo hardware repository `(schematics, pinout)`_
 
 .. figure:: img/omnimo_nrf52840_pinout.jpg
      :width: 700px
@@ -184,7 +185,7 @@ References
 .. _Powertech:
    https://powertech-dz.org/product/sans-titre/
 
-.. _`Hardware`:
+.. _`(schematics, pinout)`:
     https://github.com/eAFAQ/omnimo-nRF52840/tree/main
 
 
