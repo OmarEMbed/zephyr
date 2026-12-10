@@ -15,11 +15,13 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/l2cap.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/bluetooth.h>
 #include <zephyr/kernel.h>
 #include <zephyr/net_buf.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
@@ -165,6 +167,12 @@ static void le_read_supp_states(struct net_buf *buf, struct net_buf **evt, uint8
 
 BUILD_ASSERT(LONG_RSP_SIZE > CONFIG_BT_BUF_EVT_RX_SIZE);
 
+/* A vendor command that the driver takes a while to send, as one does that has
+ * to wait for the controller to take it.
+ */
+#define TEST_OP_SLOW_SEND BT_OP(BT_OGF_VS, 0x03fe)
+#define SLOW_SEND_TIME    K_MSEC(50)
+
 static void long_rsp(struct net_buf *buf, struct net_buf **evt, uint8_t len, uint16_t opcode)
 {
 	struct bt_hci_evt_cc_status *rp;
@@ -233,6 +241,15 @@ static bool blocks;
 /* What the driver's send() is to return for a data packet */
 static int data_err;
 
+/* Whether the driver's close() was called while it was sending the slow
+ * command, and what the driver gives once it is done sending it.
+ */
+static bool closed_in_send;
+static K_SEM_DEFINE(slow_send_done, 0, 1);
+
+/* Given for every data packet that the driver's send() is handed */
+static K_SEM_DEFINE(data_sem, 0, K_SEM_MAX_LIMIT);
+
 /* How long the controller takes to respond to a reset, as one at the other end
  * of a UART or USB link does.
  */
@@ -296,6 +313,35 @@ static void disconnect_rsp_handler(struct k_work *work)
 
 static K_WORK_DELAYABLE_DEFINE(disconnect_rsp_work, disconnect_rsp_handler);
 
+/* The Host Number Of Completed Packets commands that the controller has been
+ * given: how many, and the first entry of each of the first few of them.
+ */
+#define HOST_NCP_LOG_SIZE 4U
+
+struct host_ncp {
+	uint8_t num_handles;
+	uint16_t handle;
+	uint16_t count;
+};
+
+static struct host_ncp host_ncp_log[HOST_NCP_LOG_SIZE];
+static atomic_t host_ncp_num;
+static K_SEM_DEFINE(host_ncp_sem, 0, K_SEM_MAX_LIMIT);
+
+static void host_ncp_handle(const struct net_buf *cmd)
+{
+	const struct bt_hci_cp_host_num_completed_packets *cp = (const void *)cmd->data;
+	atomic_val_t num = atomic_inc(&host_ncp_num);
+
+	if (num < HOST_NCP_LOG_SIZE) {
+		host_ncp_log[num].num_handles = cp->num_handles;
+		host_ncp_log[num].handle = sys_le16_to_cpu(cp->h[0].handle);
+		host_ncp_log[num].count = sys_le16_to_cpu(cp->h[0].count);
+	}
+
+	k_sem_give(&host_ncp_sem);
+}
+
 static void cmd_handle(const struct device *dev, struct net_buf *cmd)
 {
 	struct net_buf *evt = NULL;
@@ -304,6 +350,12 @@ static void cmd_handle(const struct device *dev, struct net_buf *cmd)
 
 	chdr = net_buf_pull_mem(cmd, sizeof(*chdr));
 	opcode = sys_le16_to_cpu(chdr->opcode);
+
+	if (opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
+		/* The controller does not respond to this command */
+		host_ncp_handle(cmd);
+		return;
+	}
 
 	if (opcode == BT_HCI_OP_DISCONNECT) {
 		const struct bt_hci_cp_disconnect *cp = (const void *)cmd->data;
@@ -365,6 +417,7 @@ static int driver_send(const struct device *dev, struct net_buf *buf)
 
 	if (type != BT_HCI_H4_CMD) {
 		data_count++;
+		k_sem_give(&data_sem);
 
 		if (data_err != 0) {
 			/* The buffer stays with the caller */
@@ -374,6 +427,14 @@ static int driver_send(const struct device *dev, struct net_buf *buf)
 		/* The command timeout of the Host is 10 s. */
 		k_sleep(K_SECONDS(15));
 	} else if (!silent) {
+		if (sys_get_le16(buf->data) == TEST_OP_SLOW_SEND) {
+			unsigned int closes = close_count;
+
+			(void)k_sleep(SLOW_SEND_TIME);
+			closed_in_send = (close_count != closes);
+			k_sem_give(&slow_send_done);
+		}
+
 		cmd_handle(dev, buf);
 		silent = stops;
 	}
@@ -424,6 +485,7 @@ static void before(void *fixture)
 	reset_count = 0U;
 	disconnect_count = 0U;
 	data_count = 0U;
+	k_sem_reset(&data_sem);
 	close_count = 0U;
 }
 
@@ -512,6 +574,61 @@ static ZTEST(bt_disable, test_enable_disable_cycle)
 	zassert_true(bt_is_ready(), "Bluetooth is not ready after init");
 }
 
+static void disable_entry(void *p1, void *p2, void *p3)
+{
+	int *err = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	*err = bt_disable();
+}
+
+/* A command that the application sends while bt_disable() waits for the reset
+ * is transmitted once the controller has responded to the reset, by a driver
+ * that takes its time in send(). bt_disable() must not close the transport
+ * before send() has returned: the driver could otherwise still be sending the
+ * command during the close, or after the next bt_enable(). The command is
+ * then completed by its response, which comes before the close.
+ */
+static ZTEST(bt_disable, test_close_after_send)
+{
+	static K_THREAD_STACK_DEFINE(disable_stack,
+				     CONFIG_ZTEST_STACK_SIZE + CONFIG_TEST_EXTRA_STACK_SIZE);
+	static struct k_thread disable_thread;
+	int disable_err = -EINPROGRESS;
+	int err;
+
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE)) {
+		ztest_test_skip();
+	}
+
+	k_sem_reset(&slow_send_done);
+	reset_rsp_delay = K_MSEC(20);
+
+	/* Below the priority of the TX processor, so that the TX processor
+	 * takes the command on once the controller has responded to the reset,
+	 * before bt_disable() goes on.
+	 */
+	(void)k_thread_create(&disable_thread, disable_stack, K_THREAD_STACK_SIZEOF(disable_stack),
+			      disable_entry, &disable_err, NULL, NULL, K_PRIO_PREEMPT(1), 0,
+			      K_NO_WAIT);
+
+	(void)k_sleep(K_MSEC(10));
+	err = bt_hci_cmd_send_sync(TEST_OP_SLOW_SEND, NULL, NULL);
+
+	zassert_ok(k_thread_join(&disable_thread, K_SECONDS(1)), "bt_disable() did not return");
+	zassert_ok(k_sem_take(&slow_send_done, K_SECONDS(1)), "The command was not sent");
+	zassert_ok(disable_err, "Bluetooth disable failed (err %d)", disable_err);
+	zassert_equal(close_count, 1U, "close() was called %u times", close_count);
+	zassert_false(closed_in_send, "The transport was closed during a send");
+	zassert_ok(err, "The command failed (err %d)", err);
+
+	reset_rsp_delay = K_NO_WAIT;
+	zassert_ok(bt_enable(NULL), "Bluetooth init after a disable failed");
+	zassert_true(bt_is_ready(), "Bluetooth is not ready after init");
+}
+
 /* A controller that never responds makes bt_enable() fail, instead of the
  * Host asserting on the timeout of its first command. The transport is closed
  * again, so Bluetooth can be enabled once the controller responds.
@@ -570,7 +687,7 @@ static ZTEST(bt_disable, test_enable_silent_controller_cb)
 	zassert_true(bt_is_ready(), "Bluetooth is not ready after init");
 }
 
-static K_THREAD_STACK_DEFINE(enable_stack, CONFIG_ZTEST_STACK_SIZE);
+static K_THREAD_STACK_DEFINE(enable_stack, CONFIG_ZTEST_STACK_SIZE + CONFIG_TEST_EXTRA_STACK_SIZE);
 static struct k_thread enable_thread;
 static bool enable_returned;
 
@@ -750,8 +867,7 @@ static ZTEST(bt_disable, test_data_sent_during_disable)
 		      disconnect_count);
 	zassert_equal(data_count, 0U, "The controller was given %u data packets", data_count);
 
-	bt_conn_unref(test_conn);
-	test_conn = NULL;
+	bt_conn_drop(&test_conn);
 
 	/* The connection that was taken down with data queued for it has been
 	 * let go of, so that a new one can be had.
@@ -761,15 +877,14 @@ static ZTEST(bt_disable, test_data_sent_during_disable)
 	connect_as_peripheral();
 
 	zassert_ok(bt_disable(), "Bluetooth disable failed");
-	bt_conn_unref(test_conn);
-	test_conn = NULL;
+	bt_conn_drop(&test_conn);
 }
 
 /* The application disconnects from a thread of its own. It cannot be the
  * system workqueue, which delivers the delayed responses of the controller here
  * and must not be held up by a call that waits for one.
  */
-static K_THREAD_STACK_DEFINE(app_stack, 1024);
+static K_THREAD_STACK_DEFINE(app_stack, 1024 + CONFIG_TEST_EXTRA_STACK_SIZE);
 static struct k_work_q app_workq;
 static K_SEM_DEFINE(disconnect_returned, 0, 1);
 static int disconnect_err;
@@ -830,8 +945,7 @@ static ZTEST(bt_disable, test_command_in_flight_at_close)
 	zassert_equal(disconnect_err, -EIO, "bt_conn_disconnect() gave %d (!= %d)", disconnect_err,
 		      -EIO);
 
-	bt_conn_unref(test_conn);
-	test_conn = NULL;
+	bt_conn_drop(&test_conn);
 
 	/* Bluetooth comes up again and connects */
 	reset_rsp_delay = K_NO_WAIT;
@@ -840,8 +954,7 @@ static ZTEST(bt_disable, test_command_in_flight_at_close)
 	connect_as_peripheral();
 
 	zassert_ok(bt_disable(), "Bluetooth disable failed");
-	bt_conn_unref(test_conn);
-	test_conn = NULL;
+	bt_conn_drop(&test_conn);
 }
 
 ZTEST_SUITE(bt_conn_tx, NULL, NULL, before, NULL, NULL);
@@ -880,8 +993,7 @@ static ZTEST(bt_conn_tx, test_data_send_failure)
 	zassert_equal(disconnect_count, 1U, "The controller was told to disconnect %u times",
 		      disconnect_count);
 
-	bt_conn_unref(test_conn);
-	test_conn = NULL;
+	bt_conn_drop(&test_conn);
 }
 
 /* A connection that the controller refuses to disconnect stays, and goes on
@@ -924,7 +1036,216 @@ static ZTEST(bt_conn_tx, test_data_send_failure_disconnect_rejected)
 		      info.state);
 
 	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	bt_conn_drop(&test_conn);
+}
+
+/* Data signing has been removed: a Write Without Response that asks for it on
+ * a connection that is not encrypted fails, and what is sent after it still
+ * goes out.
+ */
+static ZTEST(bt_conn_tx, test_write_without_response_signed)
+{
+	const uint8_t value = 0U;
+
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE)) {
+		ztest_test_skip();
+	}
+
+	connect_as_peripheral();
+
+	zexpect_equal(bt_gatt_write_without_response(test_conn, 1U, &value, sizeof(value), true),
+		      -ENOTSUP, "Signing was not refused");
+	zassert_ok(bt_gatt_write_without_response(test_conn, 1U, &value, sizeof(value), false),
+		   "Failed to queue the write");
+
+	/* The TX processor sends it once this thread waits: the timeout only bounds a failure */
+	zassert_ok(k_sem_take(&data_sem, K_SECONDS(1)), "The write was not sent");
+	zexpect_equal(data_count, 1U, "The driver was given %u data packets", data_count);
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	bt_conn_drop(&test_conn);
+}
+
+/* A dynamic LE L2CAP channel ID that no channel has: the Host drops what the
+ * peer sends on it, once it has received it.
+ */
+#define TEST_UNKNOWN_CID 0x007FU
+
+/* The peer sends an L2CAP PDU on the connection */
+static void l2cap_pdu_recv(uint16_t cid, const uint8_t *data, uint16_t len)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
+	struct bt_hci_acl_hdr *hdr;
+	struct net_buf *buf;
+
+	buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER);
+	hdr = net_buf_add(buf, sizeof(*hdr));
+	hdr->handle = sys_cpu_to_le16(bt_acl_handle_pack(TEST_CONN_HANDLE, BT_ACL_START));
+	hdr->len = sys_cpu_to_le16(BT_L2CAP_HDR_SIZE + len);
+	net_buf_add_le16(buf, len);
+	net_buf_add_le16(buf, cid);
+	net_buf_add_mem(buf, data, len);
+	bt_hci_recv(dev, buf);
+}
+
+static void host_ncp_reset(void)
+{
+	atomic_clear(&host_ncp_num);
+	k_sem_reset(&host_ncp_sem);
+}
+
+/* The Host reports nothing more */
+static void expect_no_more_host_ncp(void)
+{
+	/* Not in the assertion, whose message would count before the wait */
+	int err = k_sem_take(&host_ncp_sem, K_MSEC(100));
+
+	zassert_equal(err, -EAGAIN, "%ld Host Number Of Completed Packets commands",
+		      (long)atomic_get(&host_ncp_num));
+}
+
+/* The Host reports count completed packets for handle, in a command for that
+ * connection alone, and reports nothing else.
+ */
+static void expect_host_ncp(uint16_t handle, uint16_t count)
+{
+	zassert_ok(k_sem_take(&host_ncp_sem, K_SECONDS(1)),
+		   "No Host Number Of Completed Packets command");
+	zassert_equal(host_ncp_log[0].num_handles, 1U, "Reported for %u connections",
+		      host_ncp_log[0].num_handles);
+	zassert_equal(host_ncp_log[0].handle, handle, "Reported for handle 0x%04x",
+		      host_ncp_log[0].handle);
+	zassert_equal(host_ncp_log[0].count, count, "Reported %u packets", host_ncp_log[0].count);
+	expect_no_more_host_ncp();
+}
+
+ZTEST_SUITE(bt_host_ncp, NULL, NULL, before, NULL, NULL);
+
+/* A received packet that is dropped before the Host has looked up its
+ * connection is reported for none, and in particular not for the first
+ * connection, which the zeroed metadata of the buffer would name. The packet
+ * that the Host does receive is reported for its connection.
+ */
+static ZTEST(bt_host_ncp, test_dropped_packets_not_reported)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
+	const uint8_t data = 0x00U;
+	struct net_buf *buf;
+
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE) ||
+	    !IS_ENABLED(CONFIG_BT_HCI_ACL_FLOW_CONTROL)) {
+		ztest_test_skip();
+	}
+
+	connect_as_peripheral();
+	host_ncp_reset();
+
+	/* The driver gives up on a packet that it had a buffer for */
+	net_buf_unref(bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER));
+
+	/* A packet too short for its header */
+	buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER);
+	net_buf_add_le16(buf, bt_acl_handle_pack(TEST_CONN_HANDLE, BT_ACL_START));
+	bt_hci_recv(dev, buf);
+
+	l2cap_pdu_recv(TEST_UNKNOWN_CID, &data, sizeof(data));
+	expect_host_ncp(TEST_CONN_HANDLE, 1U);
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	bt_conn_drop(&test_conn);
+}
+
+/* A packet that carries less data than its ACL header says is dropped, and
+ * reported as completed for its connection.
+ */
+static ZTEST(bt_host_ncp, test_length_mismatch_reported)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
+	struct bt_hci_acl_hdr *hdr;
+	struct net_buf *buf;
+
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE) ||
+	    !IS_ENABLED(CONFIG_BT_HCI_ACL_FLOW_CONTROL)) {
+		ztest_test_skip();
+	}
+
+	connect_as_peripheral();
+	host_ncp_reset();
+
+	/* An L2CAP PDU of one byte, without that byte */
+	buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER);
+	hdr = net_buf_add(buf, sizeof(*hdr));
+	hdr->handle = sys_cpu_to_le16(bt_acl_handle_pack(TEST_CONN_HANDLE, BT_ACL_START));
+	hdr->len = sys_cpu_to_le16(BT_L2CAP_HDR_SIZE + 1U);
+	net_buf_add_le16(buf, 1U);
+	net_buf_add_le16(buf, TEST_UNKNOWN_CID);
+	bt_hci_recv(dev, buf);
+
+	expect_host_ncp(TEST_CONN_HANDLE, 1U);
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
 	bt_conn_unref(test_conn);
 	test_conn = NULL;
 }
 #endif /* CONFIG_BT_PERIPHERAL && CONFIG_BT_GATT_CLIENT */
+
+#if defined(CONFIG_BT_OBSERVER)
+static K_THREAD_STACK_DEFINE(scan_stop_stack,
+			     CONFIG_ZTEST_STACK_SIZE + CONFIG_TEST_EXTRA_STACK_SIZE);
+static struct k_thread scan_stop_thread;
+static bool scan_stopped_during_reset;
+static bool scan_stop_returned;
+static int scan_stop_err;
+
+static void scan_stop_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	scan_stopped_during_reset = !bt_is_ready() && k_work_delayable_is_pending(&reset_rsp_work);
+	scan_stop_err = bt_le_scan_stop();
+	scan_stop_returned = true;
+}
+
+/* An application thread that stops scanning while bt_disable() waits for the
+ * controller to be reset holds the locks of the scanner while it waits for the
+ * command buffer, which the reset has. It gets the buffer only after the reset
+ * has completed, the Host has reset the scanner state and closed the
+ * transport, so the command fails. The call must still return and release the
+ * locks.
+ */
+static ZTEST(bt_disable, test_scan_stop_during_disable)
+{
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE)) {
+		ztest_test_skip();
+	}
+
+	zassert_ok(bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL), "Scanning failed to start");
+
+	scan_stopped_during_reset = false;
+	scan_stop_returned = false;
+	reset_rsp_delay = K_MSEC(20);
+
+	/* Lower in priority than the test thread, so that it runs only while
+	 * bt_disable() waits, and is not run again before bt_disable() returns.
+	 */
+	(void)k_thread_create(&scan_stop_thread, scan_stop_stack,
+			      K_THREAD_STACK_SIZEOF(scan_stop_stack), scan_stop_entry, NULL, NULL,
+			      NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, K_MSEC(10));
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	zassert_ok(k_thread_join(&scan_stop_thread, K_SECONDS(1)), "The stop did not return");
+
+	zassert_true(scan_stopped_during_reset, "Scanning was not stopped during the reset");
+	zassert_true(scan_stop_returned, "bt_le_scan_stop() did not return");
+	zassert_equal(scan_stop_err, -EHOSTDOWN, "bt_le_scan_stop() gave %d (!= %d)", scan_stop_err,
+		      -EHOSTDOWN);
+
+	/* The scanner is usable after the next enable */
+	reset_rsp_delay = K_NO_WAIT;
+	zassert_ok(bt_enable(NULL), "Bluetooth init after a disable failed");
+	zassert_ok(bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL), "Scanning failed to start");
+	zassert_ok(bt_le_scan_stop(), "Scanning failed to stop");
+}
+#endif /* CONFIG_BT_OBSERVER */

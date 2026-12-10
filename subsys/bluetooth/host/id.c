@@ -148,7 +148,7 @@ static int set_random_address(const bt_addr_t *addr)
 
 	net_buf_add_mem(buf, addr, sizeof(*addr));
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		if (err == -EACCES) {
 			/* If we are here we probably tried to set a random
@@ -207,7 +207,7 @@ int bt_id_set_adv_random_addr(struct bt_le_ext_adv *adv,
 	cp->handle = adv->handle;
 	bt_addr_copy(&cp->bdaddr, addr);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR, buf,
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR, net_buf_take_plain(&buf),
 				   NULL);
 	if (err) {
 		return err;
@@ -215,6 +215,21 @@ int bt_id_set_adv_random_addr(struct bt_le_ext_adv *adv,
 
 	if (&adv->adv_addr.a != addr) {
 		bt_addr_le_copy_addr(&adv->adv_addr, addr, BT_ADDR_LE_RANDOM);
+	}
+
+	if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) &&
+	    IS_ENABLED(CONFIG_BT_BROADCASTER)) {
+		err = bt_le_decision_data_refresh(adv);
+		if (err != 0) {
+			/* The caller fails without updating the set, so the flags no longer
+			 * describe the address the Controller holds. Clearing them makes the next
+			 * start write a new address instead of advertising this one.
+			 */
+			atomic_clear_bit(adv->flags, BT_ADV_RPA_VALID);
+			atomic_clear_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED);
+		}
+
+		return err;
 	}
 
 	return 0;
@@ -242,7 +257,8 @@ static void adv_rpa_expired(struct bt_le_ext_adv *adv, void *data)
 		}
 		bool *rpa_invalid_set_ptr = data;
 
-		if (!rpa_invalid) {
+		/* NULL when limited advertising ends, which rotates no shared RPA */
+		if (!rpa_invalid && rpa_invalid_set_ptr != NULL) {
 			rpa_invalid_set_ptr[adv->id] = false;
 		}
 	} else {
@@ -326,7 +342,8 @@ static void le_rpa_timeout_update(void)
 
 		cp = net_buf_add(buf, sizeof(*cp));
 		cp->rpa_timeout = sys_cpu_to_le16(bt_dev.rpa_timeout);
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, buf, NULL);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, net_buf_take_plain(&buf),
+					   NULL);
 		if (err) {
 			LOG_ERR("Failed to send HCI RPA timeout command");
 			goto submit;
@@ -342,11 +359,21 @@ submit:
 
 static void le_rpa_timeout_submit(void)
 {
+	/* Read once: bt_le_set_rpa_timeout() may change it from another thread. */
+	const uint16_t timeout = bt_dev.rpa_timeout;
+	int ret;
+
 #if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
 	le_rpa_timeout_update();
 #endif
 
-	(void)bt_work_schedule(&bt_dev.rpa_update, K_SECONDS(bt_dev.rpa_timeout));
+	/* 0 means already pending: that timer keeps its recorded timeout */
+	ret = bt_work_schedule(&bt_dev.rpa_update, K_SECONDS(timeout));
+	if (ret < 0) {
+		LOG_ERR("Failed to schedule the RPA update: %d", ret);
+	} else if (ret > 0) {
+		bt_dev.rpa_update_timeout = timeout;
+	}
 }
 
 /* this function sets new RPA only if current one is no longer valid */
@@ -603,11 +630,19 @@ static void adv_enable_rpa(struct bt_le_ext_adv *adv, void *data)
 		err = bt_id_set_adv_private_addr(adv, adv->options);
 		if (err) {
 			LOG_WRN("Failed to update advertiser RPA address (%d)", err);
+
+			if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) &&
+			    IS_ENABLED(CONFIG_BT_BROADCASTER) && bt_le_decision_tag_in_use(adv)) {
+				LOG_ERR("Advertising set with a Resolvable Tag left disabled");
+				bt_le_adv_free_conn(adv);
+				return;
+			}
 		}
 
 		err = bt_le_adv_set_enable_ext(adv, true, NULL);
 		if (err) {
 			LOG_ERR("Failed to enable advertising (err %d)", err);
+			bt_le_adv_free_conn(adv);
 		}
 	}
 }
@@ -653,9 +688,14 @@ static void le_update_private_addr(void)
 
 	/* If both advertiser and scanner is running then the advertiser
 	 * ID must be BT_ID_DEFAULT, this will update the RPA address
-	 * for both roles.
+	 * for both roles. An advertiser using an NRPA gets a new NRPA,
+	 * which a running scanner then shares.
 	 */
-	err = bt_id_set_private_addr(id);
+	if (adv_enabled && (adv->options & BT_LE_ADV_OPT_USE_NRPA) != 0U) {
+		err = bt_id_set_adv_private_addr(adv, adv->options);
+	} else {
+		err = bt_id_set_private_addr(id);
+	}
 	if (err) {
 		LOG_WRN("Failed to update RPA address (%d)", err);
 		return;
@@ -726,8 +766,10 @@ static void rpa_timeout(struct k_work *work)
 	adv_enabled = le_adv_rpa_timeout();
 	le_rpa_invalidate();
 
-	/* IF no roles using the RPA is running we can stop the RPA timer */
-	if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
+	/* If no roles using the RPA are running we can stop the RPA timer. Without
+	 * a Broadcaster there are no advertising sets to call rpa_expired for.
+	 */
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) || !IS_ENABLED(CONFIG_BT_BROADCASTER)) {
 		if (!(adv_enabled || atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING) ||
 		      bt_le_scan_active_scanner_running())) {
 			return;
@@ -864,7 +906,7 @@ static int le_set_privacy_mode(const bt_addr_le_t *addr, uint8_t mode)
 	int err;
 
 	/* Check if set privacy mode command is supported */
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 39, 2)) {
+	if (!bt_dev_cmd_supported(BT_DEV_CMD_LE_SET_PRIVACY_MODE)) {
 		LOG_WRN("Set privacy mode command is not supported");
 		return 0;
 	}
@@ -881,7 +923,7 @@ static int le_set_privacy_mode(const bt_addr_le_t *addr, uint8_t mode)
 
 	net_buf_add_mem(buf, &cp, sizeof(cp));
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PRIVACY_MODE, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PRIVACY_MODE, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -903,7 +945,7 @@ static int addr_res_enable(uint8_t enable)
 	net_buf_add_u8(buf, enable);
 
 	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADDR_RES_ENABLE,
-				    buf, NULL);
+				    net_buf_take_plain(&buf), NULL);
 }
 
 static int hci_id_add(uint8_t id, const bt_addr_le_t *addr, uint8_t peer_irk[16])
@@ -932,7 +974,7 @@ static int hci_id_add(uint8_t id, const bt_addr_le_t *addr, uint8_t peer_irk[16]
 	(void)memset(cp->local_irk, 0, 16);
 #endif
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_RL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_RL, net_buf_take_plain(&buf), NULL);
 }
 
 /* Peer identities whose resolving list removal was deferred */
@@ -1203,7 +1245,7 @@ static int hci_id_del(const bt_addr_le_t *addr)
 	cp = net_buf_add(buf, sizeof(*cp));
 	bt_addr_le_copy(&cp->peer_id_addr, addr);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_RL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_RL, net_buf_take_plain(&buf), NULL);
 }
 
 static void pending_id_del_set(const bt_addr_le_t *addr, struct bt_keys *keys)
@@ -1661,7 +1703,7 @@ int bt_id_reset_irk(uint8_t id, uint8_t *irk)
 		return -EBUSY;
 	}
 
-	if (bt_keys_has_bond(id)) {
+	if (IS_ENABLED(CONFIG_BT_SMP) && bt_keys_has_bond(id)) {
 		return -ENOTEMPTY;
 	}
 
@@ -1765,6 +1807,22 @@ uint8_t bt_id_read_public_addr(bt_addr_le_t *addr)
 	return 1U;
 }
 
+/* IRK = d1(IR, 1, 0), Core v6.3, Vol 3, Part H, Appendix B.2.3 */
+static bool irk_from_ir(const uint8_t ir[16], uint8_t irk[BT_IRK_SIZE])
+{
+	static const uint8_t invalid_ir[16] = { 0 };
+
+	if (util_memeq(ir, invalid_ir, sizeof(invalid_ir))) {
+		return false;
+	}
+
+	sys_put_le16(1U, &irk[0]);
+	sys_put_le16(0U, &irk[2]);
+	(void)memset(&irk[4], 0, BT_IRK_SIZE - 4);
+
+	return bt_encrypt_le(ir, irk, irk) == 0;
+}
+
 int bt_setup_public_id_addr(void)
 {
 	bt_addr_le_t addr;
@@ -1783,7 +1841,7 @@ int bt_setup_public_id_addr(void)
 	bt_read_identity_root(ir);
 
 	if (!IS_ENABLED(CONFIG_BT_PRIVACY_RANDOMIZE_IR)) {
-		if (!bt_smp_irk_get(ir, ir_irk)) {
+		if (irk_from_ir(ir, ir_irk)) {
 			irk = ir_irk;
 		}
 	}
@@ -1857,6 +1915,12 @@ static uint8_t vs_read_static_addr(struct bt_hci_vs_static_addr addrs[], uint8_t
 
 int bt_setup_random_id_addr(void)
 {
+	if (!bt_dev_le_supported()) {
+		/* Random addresses exist only on LE */
+		LOG_ERR("No public address on a Controller without LE");
+		return -ENODEV;
+	}
+
 	/* Only read the addresses if the user has not already configured one or
 	 * more identities (!bt_dev.id_count).
 	 */
@@ -1873,7 +1937,7 @@ int bt_setup_random_id_addr(void)
 
 			if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
 			    !IS_ENABLED(CONFIG_BT_PRIVACY_RANDOMIZE_IR)) {
-				if (!bt_smp_irk_get(addrs[i].ir, ir_irk)) {
+				if (irk_from_ir(addrs[i].ir, ir_irk)) {
 					irk = ir_irk;
 				}
 			}
@@ -1909,6 +1973,25 @@ int bt_setup_random_id_addr(void)
 	return bt_id_create(NULL, NULL);
 }
 
+/* The scanner and the initiator share the random address with a legacy
+ * advertiser, which can hold an NRPA there.
+ */
+static bool is_legacy_adv_using_nrpa(void)
+{
+	struct bt_le_ext_adv *adv;
+
+	if (!IS_ENABLED(CONFIG_BT_BROADCASTER) ||
+	    (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	     BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+		return false;
+	}
+
+	adv = bt_le_adv_lookup_legacy();
+
+	return adv != NULL && atomic_test_bit(adv->flags, BT_ADV_ENABLED) &&
+	       (adv->options & BT_LE_ADV_OPT_USE_NRPA) != 0U;
+}
+
 #if defined(CONFIG_BT_CENTRAL)
 static inline bool rpa_timeout_valid_check(void)
 {
@@ -1931,6 +2014,13 @@ int bt_id_set_create_conn_own_addr(bool use_filter, uint8_t *own_addr_type)
 	}
 
 	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		if (is_legacy_adv_using_nrpa()) {
+			/* The initiator must use an RPA, but the shared random
+			 * address holds the advertiser's NRPA.
+			 */
+			return -EINVAL;
+		}
+
 		if (use_filter || rpa_timeout_valid_check()) {
 			err = bt_id_set_private_addr(BT_ID_DEFAULT);
 			if (err) {
@@ -1971,6 +2061,18 @@ int bt_id_set_create_conn_own_addr(bool use_filter, uint8_t *own_addr_type)
 	}
 
 	return 0;
+}
+
+bool bt_id_conn_random_addr_check(void)
+{
+	/* The initiator must use an RPA, but the shared random address holds
+	 * the advertiser's NRPA.
+	 */
+	if (IS_ENABLED(CONFIG_BT_PRIVACY) && is_legacy_adv_using_nrpa()) {
+		return false;
+	}
+
+	return bt_id_scan_random_addr_check();
 }
 #endif /* defined(CONFIG_BT_CENTRAL) */
 
@@ -2014,6 +2116,25 @@ static bool is_legacy_adv_using_id_addr(void)
 			   && atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY);
 }
 
+/* A legacy advertiser that advertises with the public identity address does
+ * not set a random address, so a scanner sharing its address must use the
+ * public address too.
+ */
+static bool is_legacy_adv_using_public_addr(void)
+{
+	struct bt_le_ext_adv *adv;
+
+	if (!IS_ENABLED(CONFIG_BT_BROADCASTER) ||
+	    (IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+		return false;
+	}
+
+	adv = bt_le_adv_lookup_legacy();
+
+	return adv != NULL && atomic_test_bit(adv->flags, BT_ADV_ENABLED) &&
+	       adv->adv_addr.type == BT_ADDR_LE_PUBLIC;
+}
+
 int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
 {
 	int err;
@@ -2023,6 +2144,14 @@ int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
 	}
 
 	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		if (is_legacy_adv_using_nrpa()) {
+			/* Scan with the advertiser's NRPA, the random address
+			 * cannot change while the advertiser is enabled.
+			 */
+			*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
+
+			return 0;
+		}
 
 		if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
 			*own_addr_type = BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
@@ -2057,6 +2186,8 @@ int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
 				} else {
 					*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 				}
+			} else if (is_legacy_adv_using_public_addr()) {
+				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 			} else if (is_legacy_adv_enabled()) {
 				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
 			} else {
@@ -2276,6 +2407,14 @@ int bt_br_oob_get_local(struct bt_br_oob *oob)
 		return -EINVAL;
 	}
 
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		return -EAGAIN;
+	}
+
+	if (!BT_FEAT_BREDR(bt_dev.features)) {
+		return -ENOTSUP;
+	}
+
 	bt_addr_copy(&oob->addr, &bt_dev.id_addr[0].a);
 
 	return 0;
@@ -2293,6 +2432,10 @@ int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob)
 
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		return -EAGAIN;
+	}
+
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
 	}
 
 	if (id >= bt_dev.id_count || bt_addr_le_eq(&bt_dev.id_addr[id], BT_ADDR_LE_ANY)) {
@@ -2330,6 +2473,13 @@ int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob)
 			/* Cannot set a new RPA address while advertising with
 			 * random static identity address for a different
 			 * identity.
+			 */
+			return -EINVAL;
+		}
+
+		if (is_legacy_adv_using_nrpa()) {
+			/* Cannot set a new RPA address while advertising with
+			 * an NRPA.
 			 */
 			return -EINVAL;
 		}
