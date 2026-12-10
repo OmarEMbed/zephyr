@@ -46,7 +46,7 @@ with Feather-compatible sensors, click boards, Pmod modules and I2C sensors.
 - Qwiic/Stemma QT I2C connector (separate I2C bus)
 - 26 GPIOs on an Adafruit-Feather-compatible header
 - 2x5, 1.27 mm SWD debug header (SWDIO, SWCLK, SWO, RESET)
-- NFC antenna connector on P0.09 (NFC1) / P0.10 (NFC2)
+- NFC antenna pins on P0.09 (NFC1) / P0.10 (NFC2)
 - USB VID/PID: ``0x1209:0xCECE`` (pid.codes registered)
 
 .. figure:: img/omnimo_nrf52840_pinout.jpg
