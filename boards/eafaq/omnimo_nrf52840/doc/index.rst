@@ -7,12 +7,12 @@ Overview
 ********
 
 The Omnimo nRF52840 is a compact (68 x 25.4 mm) development board built
-around the Nordic Semiconductor nRF52840 multiprotocol SoC (mounted as a
-Raytec MDBT50Q-1MV2 module), designed and produced by `eAFAQ`_ and sold on
+around the Nordic Semiconductor nRF52840 multiprotocol SoC, designed and produced by `eAFAQ`_ and sold on
 `Crowd Supply`_ , `Elecrow`_ and `Powertech`_. It combines four expansion systems on one board: an
 Adafruit-Feather-compatible GPIO header, a mikroBUS socket, a Pmod
 socket and a Qwiic/Stemma QT connector, making it easy to prototype
-with Feather-compatible sensors, click boards, Pmod modules and I2C sensors.
+with Feather-compatible sensors, click boards, Pmod modules and I2C sensors. It is ideal for projects centered around mobile 
+applications and a wide range of electronic and IoT projects. 
 
 .. figure:: img/omnimo_nrf52840.jpg
      :width: 500px
@@ -76,8 +76,7 @@ On-board peripherals
 * BTN2         = P1.07, active low (internal pull-up)
 * RESET        = P0.18
 * VBAT monitor = P0.29 (AIN5, VBAT/2, R14 = R15 = 100k)
-* VOUT_EN      = P1.04 (high = VOUT on; on-board pull-up enables VOUT
-  when the pin is left unconfigured)
+* VOUT_EN      = P1.04 
 
 Feather header
 --------------
@@ -86,10 +85,7 @@ Feather header
 * SDA = P0.12, SCL = P0.11 (i2c0, shared with mikroBUS)
 * SCK = P0.14, MOSI = P0.13, MISO = P0.15 (spi1, shares the SPIM1
   instance with the Qwiic bus)
-* D2 = P1.09, D5 = P1.08, D6 = P0.07, D9 = P0.26, D10 = P0.27,
-  D11 = P1.14, D12 = P1.13, D13 = P1.12
-* A0 = P0.04, A1 = P0.05, A2 = P0.30, A3 = P0.28, A4 = P0.02,
-  A5 = P0.03, A6 = P0.29 (battery), A7 = P0.31
+
 
 mikroBUS socket
 ---------------
@@ -98,16 +94,14 @@ mikroBUS socket
   MOSI = P1.09 (spi2)
 * PWM = P0.27 (pwm0), INT = P0.26
 * RX = P0.07, TX = P1.08 (uart1)
-* SDA = P0.12, SCL = P0.11 (i2c0, shared with the Feather header)
-* 3.3 V and GND are provided; the socket is powered from VOUT
+* SDA = P0.12, SCL = P0.11
+
 
 Pmod socket
 -----------
 
 * PMOD1 = P0.28, PMOD2 = P0.30, PMOD3 = P0.05, PMOD4 = P0.04
 * PMOD5 = P1.11, PMOD6 = P1.01, PMOD7 = P1.03, PMOD8 = P1.05
-* PMOD1-PMOD4 map to spi0 in Pmod SPI (type 2A) order: CS = PMOD1,
-  MOSI = PMOD2, MISO = PMOD3, SCK = PMOD4. 
 
 Qwiic/Stemma QT connector
 -------------------------
@@ -149,23 +143,6 @@ are three ways to program it:
         -DCONFIG_BUILD_OUTPUT_UF2=y \
         -DCONFIG_BUILD_OUTPUT_UF2_FAMILY_ID=0xADA52840
 
-3. **OTA / serial DFU**: through the preloaded bootloader with
-   ``adafruit-nrfutil`` over the USB serial port, or a BLE-based
-   DFU application.
-
-Console output
-==============
-
-By default the console is assigned to ``uart0`` (Feather header,
-115200 8N1). Open a terminal:
-
-.. code-block:: console
-
-   $ minicom -D <tty_device> -b 115200
-
-The native USB device (``zephyr_udc0``) is enabled, so applications
-can also expose a CDC ACM console over the USB Type-C connector by
-selecting the appropriate console Kconfig options.
 
 Testing
 =======
